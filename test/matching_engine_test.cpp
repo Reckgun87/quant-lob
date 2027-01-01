@@ -1,6 +1,7 @@
 #include "quant_lob/matching_engine.hpp"
 #include "quant_lob/memory_pool.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
