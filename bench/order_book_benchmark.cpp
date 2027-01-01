@@ -6,24 +6,25 @@
 #include <vector>
 #include <thread>
 #include <chrono>
+#include <atomic>
 
 using namespace quant_lob;
 
 // Global pool for benchmarks
-static OrderPool* g_order_pool = nullptr;
-static MatchingEngine* g_engine = nullptr;
+static std::atomic<OrderPool*> g_order_pool{nullptr};
+static std::atomic<MatchingEngine*> g_engine{nullptr};
 
 // Benchmark: Limit order insertion (no matching)
 static void BM_LimitOrderInsert(benchmark::State& state) {
-    const uint64_t base_price = 100000; // 100.0000 in ticks
+    const uint64_t base_price = 100000;
     const Side side = Side::Buy;
     uint64_t client_id = 1;
     uint64_t timestamp = 1000000;
 
+    MatchingEngine* engine = g_engine.load(std::memory_order_acquire);
     for (auto _ : state) {
-        // Alternate prices to fill different levels
         uint64_t price = base_price - (state.iterations() % 100);
-        g_engine->submit_limit_order(client_id++, price, 100, side, timestamp++);
+        engine->submit_limit_order(client_id++, price, 100, side, timestamp++);
     }
     state.SetItemsProcessed(state.iterations());
 }
@@ -31,27 +32,27 @@ BENCHMARK(BM_LimitOrderInsert)->Threads(1)->UseRealTime()->Unit(benchmark::kNano
 
 // Benchmark: Market order matching against full book
 static void BM_MarketOrderMatch(benchmark::State& state) {
-    // Pre-populate book with 1000 orders on each side
-    static bool initialized = false;
-    if (!initialized) {
+    MatchingEngine* engine = g_engine.load(std::memory_order_acquire);
+    
+    // Pre-populate book with 1000 orders on each side (once per benchmark run)
+    static std::atomic<bool> initialized{false};
+    if (!initialized.exchange(true)) {
         for (uint64_t i = 0; i < 1000; ++i) {
-            g_engine->submit_limit_order(i + 1, 100000 - i, 100, Side::Buy, 1000000 + i);
-            g_engine->submit_limit_order(i + 1001, 100100 + i, 100, Side::Sell, 2000000 + i);
+            engine->submit_limit_order(i + 1, 100000 - i, 100, Side::Buy, 1000000 + i);
+            engine->submit_limit_order(i + 1001, 100100 + i, 100, Side::Sell, 2000000 + i);
         }
-        initialized = true;
     }
 
     uint64_t client_id = 10000;
     uint64_t timestamp = 3000000;
 
     for (auto _ : state) {
-        g_engine->submit_market_order(client_id++, 100, Side::Buy, timestamp++);
-        g_engine->submit_market_order(client_id++, 100, Side::Sell, timestamp++);
+        engine->submit_market_order(client_id++, 100, Side::Buy, timestamp++);
+        engine->submit_market_order(client_id++, 100, Side::Sell, timestamp++);
         
-        // Repopulate occasionally
         if (client_id % 100 == 0) {
-            g_engine->submit_limit_order(client_id++, 99900, 1000, Side::Buy, timestamp++);
-            g_engine->submit_limit_order(client_id++, 100200, 1000, Side::Sell, timestamp++);
+            engine->submit_limit_order(client_id++, 99900, 1000, Side::Buy, timestamp++);
+            engine->submit_limit_order(client_id++, 100200, 1000, Side::Sell, timestamp++);
         }
     }
     state.SetItemsProcessed(state.iterations() * 2);
@@ -60,11 +61,13 @@ BENCHMARK(BM_MarketOrderMatch)->Threads(1)->UseRealTime()->Unit(benchmark::kNano
 
 // Benchmark: Mixed workload (realistic HFT simulation)
 static void BM_MixedWorkload(benchmark::State& state) {
-    static std::mt19937_64 rng(42);
-    static std::uniform_int_distribution<uint64_t> price_dist(99000, 101000);
-    static std::uniform_int_distribution<uint64_t> qty_dist(10, 1000);
-    static std::uniform_int_distribution<uint64_t> side_dist(0, 1);
-    static std::uniform_real_distribution<double> type_dist(0.0, 1.0);
+    MatchingEngine* engine = g_engine.load(std::memory_order_acquire);
+    
+    static thread_local std::mt19937_64 rng(42);
+    static thread_local std::uniform_int_distribution<uint64_t> price_dist(99000, 101000);
+    static thread_local std::uniform_int_distribution<uint64_t> qty_dist(10, 1000);
+    static thread_local std::uniform_int_distribution<uint64_t> side_dist(0, 1);
+    static thread_local std::uniform_real_distribution<double> type_dist(0.0, 1.0);
 
     uint64_t client_id = 1;
     uint64_t timestamp = 1;
@@ -76,16 +79,13 @@ static void BM_MixedWorkload(benchmark::State& state) {
         double r = type_dist(rng);
 
         if (r < 0.7) {
-            // 70% limit orders
-            g_engine->submit_limit_order(client_id++, price, qty, side, timestamp++);
+            engine->submit_limit_order(client_id++, price, qty, side, timestamp++);
         } else if (r < 0.9) {
-            // 20% market orders
-            g_engine->submit_market_order(client_id++, qty, side, timestamp++);
+            engine->submit_market_order(client_id++, qty, side, timestamp++);
         } else {
-            // 10% cancels (simplified - cancel random recent order)
             if (client_id > 10) {
                 uint64_t cancel_id = std::uniform_int_distribution<uint64_t>(1, client_id - 1)(rng);
-                g_engine->cancel_order(cancel_id);
+                engine->cancel_order(cancel_id);
             }
             timestamp++;
         }
@@ -96,24 +96,25 @@ BENCHMARK(BM_MixedWorkload)->Threads(1)->UseRealTime()->Unit(benchmark::kNanosec
 
 // Benchmark: Order cancellation
 static void BM_OrderCancel(benchmark::State& state) {
+    MatchingEngine* engine = g_engine.load(std::memory_order_acquire);
+    
     // Pre-populate with orders to cancel
-    static bool initialized = false;
-    static std::vector<uint64_t> order_ids;
-    if (!initialized) {
+    static std::atomic<bool> initialized{false};
+    static thread_local std::vector<uint64_t> order_ids;
+    if (!initialized.exchange(true)) {
         for (uint64_t i = 0; i < 10000; ++i) {
-            uint64_t id = g_engine->submit_limit_order(i + 1, 100000 - (i % 100), 100, Side::Buy, i);
+            uint64_t id = engine->submit_limit_order(i + 1, 100000 - (i % 100), 100, Side::Buy, i);
             if (id) order_ids.push_back(id);
         }
-        initialized = true;
     }
 
     size_t idx = 0;
     for (auto _ : state) {
         if (idx < order_ids.size()) {
-            g_engine->cancel_order(order_ids[idx++]);
+            engine->cancel_order(order_ids[idx++]);
         } else {
-            idx = 0; // Wrap around
-            g_engine->cancel_order(order_ids[idx++]);
+            idx = 0;
+            engine->cancel_order(order_ids[idx++]);
         }
     }
     state.SetItemsProcessed(state.iterations());
@@ -122,19 +123,20 @@ BENCHMARK(BM_OrderCancel)->Threads(1)->UseRealTime()->Unit(benchmark::kNanosecon
 
 // Benchmark: Depth query (top 10 levels)
 static void BM_DepthQuery(benchmark::State& state) {
+    MatchingEngine* engine = g_engine.load(std::memory_order_acquire);
+    
     // Pre-populate
-    static bool initialized = false;
-    if (!initialized) {
+    static std::atomic<bool> initialized{false};
+    if (!initialized.exchange(true)) {
         for (uint64_t i = 0; i < 1000; ++i) {
-            g_engine->submit_limit_order(i + 1, 100000 - i, 100, Side::Buy, 1000000 + i);
-            g_engine->submit_limit_order(i + 1001, 100100 + i, 100, Side::Sell, 2000000 + i);
+            engine->submit_limit_order(i + 1, 100000 - i, 100, Side::Buy, 1000000 + i);
+            engine->submit_limit_order(i + 1001, 100100 + i, 100, Side::Sell, 2000000 + i);
         }
-        initialized = true;
     }
 
     for (auto _ : state) {
-        auto bids = g_engine->book().bid_depth(10);
-        auto asks = g_engine->book().ask_depth(10);
+        auto bids = engine->book().bid_depth(10);
+        auto asks = engine->book().ask_depth(10);
         benchmark::DoNotOptimize(bids);
         benchmark::DoNotOptimize(asks);
     }
@@ -144,9 +146,11 @@ BENCHMARK(BM_DepthQuery)->Threads(1)->UseRealTime()->Unit(benchmark::kNanosecond
 
 // Benchmark: Memory pool allocation throughput
 static void BM_PoolAllocation(benchmark::State& state) {
+    OrderPool* pool = g_order_pool.load(std::memory_order_acquire);
+    
     for (auto _ : state) {
-        void* ptr = g_order_pool->allocate(sizeof(Order), alignof(Order));
-        g_order_pool->deallocate(ptr, sizeof(Order), alignof(Order));
+        void* ptr = pool->allocate(sizeof(Order), alignof(Order));
+        pool->deallocate(ptr, sizeof(Order), alignof(Order));
     }
     state.SetItemsProcessed(state.iterations());
 }
@@ -155,21 +159,24 @@ BENCHMARK(BM_PoolAllocation)->Threads(1)->UseRealTime()->Unit(benchmark::kNanose
 // Setup/teardown
 static void Setup(const benchmark::State& state) {
     if (state.thread_index() == 0) {
-        g_order_pool = new OrderPool(sizeof(Order), 1000000);
-        g_engine = new MatchingEngine(OrderBook::DEFAULT_PRICE_TICKS, PoolAllocator<Order>(g_order_pool));
+        OrderPool* pool = new OrderPool(sizeof(Order), 1000000);
+        MatchingEngine* engine = new MatchingEngine(OrderBook::DEFAULT_PRICE_TICKS, PoolAllocator<Order>(pool));
+        
+        g_order_pool.store(pool, std::memory_order_release);
+        g_engine.store(engine, std::memory_order_release);
     }
     // Wait for initialization
-    while (!g_order_pool || !g_engine) {
+    while (!g_order_pool.load(std::memory_order_acquire) || !g_engine.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
 }
 
 static void Teardown(const benchmark::State& state) {
     if (state.thread_index() == 0) {
-        delete g_engine;
-        delete g_order_pool;
-        g_engine = nullptr;
-        g_order_pool = nullptr;
+        MatchingEngine* engine = g_engine.exchange(nullptr, std::memory_order_acq_rel);
+        OrderPool* pool = g_order_pool.exchange(nullptr, std::memory_order_acq_rel);
+        delete engine;
+        delete pool;
     }
 }
 
