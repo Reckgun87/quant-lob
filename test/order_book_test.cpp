@@ -15,7 +15,7 @@ void test_basic_limit_order() {
     uint64_t id = engine.submit_limit_order(1, 100000, 100, Side::Buy, 1000);
     assert(id != 0);
     assert(engine.book().best_bid() == 100000);
-    assert(engine.book().best_ask() > engine.book().max_price_);
+    assert(engine.book().best_ask() > engine.book().max_price());
     assert(engine.book().total_orders() == 1);
     std::cout << "PASS\n";
 }
@@ -56,7 +56,7 @@ void test_matching_buy_crosses_sell() {
     // Book should be empty
     assert(engine.book().total_orders() == 0);
     assert(engine.book().best_bid() == 0);
-    assert(engine.book().best_ask() > engine.book().max_price_);
+    assert(engine.book().best_ask() > engine.book().max_price());
     std::cout << "PASS\n";
 }
 
@@ -192,11 +192,11 @@ void test_spread_calculation() {
     MatchingEngine engine(1000000, PoolAllocator<Order>(&pool));
 
     // Empty book
-    assert(engine.book().spread() == engine.book().max_price_);
+    assert(engine.book().spread() == engine.book().max_price());
 
     // One side only
     engine.submit_limit_order(1, 100000, 100, Side::Buy, 1000);
-    assert(engine.book().spread() == engine.book().max_price_);
+    assert(engine.book().spread() == engine.book().max_price());
 
     engine.submit_limit_order(2, 100100, 100, Side::Sell, 1001);
     assert(engine.book().spread() == 100); // 100100 - 100000

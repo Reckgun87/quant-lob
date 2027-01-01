@@ -106,6 +106,9 @@ public:
     // Current sequence number (increments on each mutation)
     [[nodiscard]] uint64_t sequence() const noexcept { return sequence_; }
 
+    // Maximum price tick value
+    [[nodiscard]] uint64_t max_price() const noexcept { return max_price_; }
+
     // Friend for matching engine to access internals
     friend class MatchingEngine;
 
