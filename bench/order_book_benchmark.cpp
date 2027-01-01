@@ -153,7 +153,7 @@ static void BM_PoolAllocation(benchmark::State& state) {
 BENCHMARK(BM_PoolAllocation)->Threads(1)->UseRealTime()->Unit(benchmark::kNanosecond);
 
 // Setup/teardown
-static void Setup(benchmark::State& state) {
+static void Setup(const benchmark::State& state) {
     if (state.thread_index() == 0) {
         g_order_pool = new OrderPool(sizeof(Order), 1000000);
         g_engine = new MatchingEngine(OrderBook::DEFAULT_PRICE_TICKS, PoolAllocator<Order>(g_order_pool));
@@ -164,7 +164,7 @@ static void Setup(benchmark::State& state) {
     }
 }
 
-static void Teardown(benchmark::State& state) {
+static void Teardown(const benchmark::State& state) {
     if (state.thread_index() == 0) {
         delete g_engine;
         delete g_order_pool;

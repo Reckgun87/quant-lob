@@ -4,6 +4,7 @@
 #include "memory_pool.hpp"
 #include <cstdint>
 #include <atomic>
+#include <memory>
 
 namespace quant_lob {
 
