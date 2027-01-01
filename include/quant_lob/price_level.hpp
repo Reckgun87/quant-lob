@@ -88,15 +88,21 @@ public:
     // Allocate and construct a new order in our pool
     template<typename... Args>
     Order* emplace(Args&&... args) {
-        void* mem = alloc_.allocate(sizeof(Order), alignof(Order));
-        Order* order = alloc_.construct<Order>(std::forward<Args>(args)...);
+        // C++23 polymorphic_allocator: allocate takes only size
+        Order* order = alloc_.allocate(1);
+        try {
+            std::construct_at(order, std::forward<Args>(args)...);
+        } catch (...) {
+            alloc_.deallocate(order, 1);
+            throw;
+        }
         return push_back(order);
     }
 
     // Destroy and deallocate an order
     void destroy(Order* order) noexcept {
-        alloc_.destroy(order);
-        alloc_.deallocate(order, sizeof(Order));
+        std::destroy_at(order);
+        alloc_.deallocate(order, 1);
     }
 
 private:
