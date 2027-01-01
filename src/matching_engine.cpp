@@ -1,221 +1,233 @@
 #include "quant_lob/matching_engine.hpp"
-#include "quant_lob/order_book.hpp"
+
 #include <algorithm>
+#include <memory>
+#include <new>
 
 namespace quant_lob {
 
-uint64_t MatchingEngine::submit_limit_order(uint64_t client_id, uint64_t price,
-                                            uint64_t qty, Side side,
-                                            uint64_t timestamp_ns) {
-    if (price == 0 || qty == 0) return 0;
+MatchingEngine::MatchingEngine(std::uint64_t max_price_ticks, PoolAllocator<Order> alloc,
+                               std::uint64_t max_levels, bool record_trades)
+    : book_(max_price_ticks, alloc, max_levels),
+      alloc_(alloc),
+      record_trades_(record_trades) {}
 
-    uint64_t order_id = next_order_id_++;
-    if (order_id >= order_map_.size()) {
-        order_map_.resize(order_id + 1, nullptr);
-    }
+std::uint64_t MatchingEngine::submit_limit_order(std::uint64_t client_id, std::uint64_t price,
+                                                 std::uint64_t qty, Side side,
+                                                 std::uint64_t timestamp_ns) {
+    if (price == 0 || price > book_.max_price() || qty == 0) return 0;
 
-    // Create order directly in the book's allocator
-    PriceLevel* level = book_.get_or_create_level(price);
-    if (!level) return 0;
+    const std::uint64_t order_id = next_order_id_;
 
-    Order* order = level->emplace(order_id, client_id, price, qty, side, OrderType::Limit, timestamp_ns);
-    if (!order) return 0;
-
-    order_map_[order_id] = order;
-    ++total_orders_submitted_;
-    book_.sequence_++;
-
-    // Update best bid/ask
-    if (side == Side::Buy) {
-        book_.update_best_bid(price);
-    } else {
-        book_.update_best_ask(price);
-    }
-
-    // Try to match immediately if crossing the spread
-    uint64_t remaining = match_order(order, timestamp_ns);
-
-    if (remaining == 0) {
-        // Fully filled
-        order->status = OrderStatus::Filled;
-        order_map_[order_id] = nullptr; // Remove from map
-        level->remove(order);
-        level->destroy(order);
-        book_.total_orders_--;
-        notify_order_update(order_id, OrderStatus::Filled, qty);
-    } else if (remaining < qty) {
-        // Partially filled
-        order->status = OrderStatus::PartiallyFilled;
-        notify_order_update(order_id, OrderStatus::PartiallyFilled, qty - remaining);
-    } else {
-        // Not filled at all, stays in book
-        notify_order_update(order_id, OrderStatus::New, 0);
-    }
-
-    return order_id;
-}
-
-uint64_t MatchingEngine::submit_market_order(uint64_t client_id, uint64_t qty,
-                                             Side side, uint64_t timestamp_ns) {
-    if (qty == 0) return 0;
-
-    uint64_t order_id = next_order_id_++;
-    if (order_id >= order_map_.size()) {
-        order_map_.resize(order_id + 1, nullptr);
-    }
-
-    // Market orders use price 0 and are never added to book
     Order* order = nullptr;
-    // Allocate a temporary order for matching
-    PriceLevel* dummy_level = book_.get_or_create_level(1); // Use price 1 as dummy
-    if (dummy_level) {
-        order = dummy_level->emplace(order_id, client_id, 0, qty, side, OrderType::Market, timestamp_ns);
+    try {
+        order = alloc_.allocate(1);
+        std::construct_at(order, order_id, client_id, price, qty, side, OrderType::Limit,
+                          timestamp_ns);
+    } catch (...) {
+        if (order) alloc_.deallocate(order, 1);
+        return 0;  // order pool exhausted
     }
-    if (!order) return 0;
 
-    order_map_[order_id] = order;
-    ++total_orders_submitted_;
-
-    // Match against opposite side
-    uint64_t remaining = match_order(order, timestamp_ns);
-
-    // Market order always fully consumes or fails
-    if (remaining == qty) {
-        // No match possible
-        order->status = OrderStatus::Rejected;
-        notify_order_update(order_id, OrderStatus::Rejected, 0);
-        if (dummy_level) {
-            dummy_level->remove(order);
-            dummy_level->destroy(order);
+    // Grow the id -> Order* table if needed (amortised, not on every order).
+    try {
+        if (order_id >= order_map_.size()) {
+            order_map_.resize(static_cast<std::size_t>(order_id) + 1, nullptr);
         }
-        order_map_[order_id] = nullptr;
-        return 0; // Rejected
-    } else if (remaining > 0) {
-        // Partially filled (rare for market orders but possible)
-        order->status = OrderStatus::PartiallyFilled;
-        notify_order_update(order_id, OrderStatus::PartiallyFilled, qty - remaining);
-    } else {
-        // Fully filled
-        order->status = OrderStatus::Filled;
-        notify_order_update(order_id, OrderStatus::Filled, qty);
-    }
-
-    if (dummy_level) {
-        dummy_level->remove(order);
-        dummy_level->destroy(order);
+    } catch (...) {
+        std::destroy_at(order);
+        alloc_.deallocate(order, 1);
+        return 0;
     }
     order_map_[order_id] = nullptr;
+    next_order_id_ = order_id + 1;
+    ++total_orders_submitted_;
 
+    // An accepted order is always announced before any fills.
+    notify_order_update(order_id, OrderStatus::New, 0);
+
+    const std::uint64_t remaining = match_order(order, timestamp_ns);
+
+    if (remaining == 0) {
+        // Fully filled by matching; never rested.
+        order->status = OrderStatus::Filled;
+        notify_order_update(order_id, OrderStatus::Filled, qty);
+        std::destroy_at(order);
+        alloc_.deallocate(order, 1);
+        return order_id;
+    }
+
+    order->remaining_qty = remaining;
+
+    // Rest any unfilled quantity. The level was created/checked during matching
+    // only if opposing liquidity existed; create it now if necessary.
+    PriceLevel* level = book_.get_or_create_level(price);
+    if (!level) {
+        // Could not rest (level pool exhausted): treat the order as cancelled.
+        const std::uint64_t filled = qty - remaining;
+        order->status = OrderStatus::Cancelled;
+        if (filled > 0) notify_order_update(order_id, OrderStatus::PartiallyFilled, filled);
+        notify_order_update(order_id, OrderStatus::Cancelled, filled);
+        std::destroy_at(order);
+        alloc_.deallocate(order, 1);
+        return order_id;
+    }
+
+    order->status = (remaining == qty) ? OrderStatus::New : OrderStatus::PartiallyFilled;
+    book_.link_order(order);
+    order_map_[order_id] = order;
+
+    if (remaining < qty) {
+        notify_order_update(order_id, OrderStatus::PartiallyFilled, qty - remaining);
+    }
     return order_id;
 }
 
-bool MatchingEngine::cancel_order(uint64_t order_id) noexcept {
-    if (order_id >= order_map_.size()) return false;
+std::uint64_t MatchingEngine::submit_market_order(std::uint64_t client_id, std::uint64_t qty,
+                                                  Side side, std::uint64_t timestamp_ns) {
+    if (qty == 0) return 0;
+
+    const std::uint64_t order_id = next_order_id_;
+    Order incoming(order_id, client_id, 0, qty, side, OrderType::Market, timestamp_ns);
+
+    // Market orders are never registered in order_map_: they cannot rest.
+    next_order_id_ = order_id + 1;
+    ++total_orders_submitted_;
+
+    notify_order_update(order_id, OrderStatus::New, 0);
+    const std::uint64_t remaining = match_order(&incoming, timestamp_ns);
+    const std::uint64_t filled = qty - remaining;
+
+    if (filled == 0) {
+        incoming.status = OrderStatus::Rejected;
+        notify_order_update(order_id, OrderStatus::Rejected, 0);
+        return 0;
+    }
+    if (remaining > 0) {
+        // IOC: unfilled remainder is cancelled.
+        incoming.status = OrderStatus::PartiallyFilled;
+        notify_order_update(order_id, OrderStatus::PartiallyFilled, filled);
+    } else {
+        incoming.status = OrderStatus::Filled;
+        notify_order_update(order_id, OrderStatus::Filled, filled);
+    }
+    return order_id;
+}
+
+bool MatchingEngine::cancel_order(std::uint64_t order_id) noexcept {
+    if (order_id == 0 || order_id >= order_map_.size()) return false;
     Order* order = order_map_[order_id];
     if (!order) return false;
 
-    bool cancelled = book_.cancel_order(order);
-    if (cancelled) {
-        order->status = OrderStatus::Cancelled;
-        order_map_[order_id] = nullptr;
-        notify_order_update(order_id, OrderStatus::Cancelled, order->quantity - order->remaining_qty);
-    }
-    return cancelled;
+    // Capture everything needed for the callback before destroying the order.
+    const std::uint64_t filled = order->quantity - order->remaining_qty;
+
+    book_.unlink_order(order);
+    order_map_[order_id] = nullptr;
+    std::destroy_at(order);
+    alloc_.deallocate(order, 1);
+
+    notify_order_update(order_id, OrderStatus::Cancelled, filled);
+    return true;
 }
 
-uint64_t MatchingEngine::match_order(Order* incoming, uint64_t timestamp_ns) {
-    Side incoming_side = incoming->side;
-    Side resting_side = opposite(incoming_side);
-
-    // For market orders, price is 0, so we match against best opposite price
-    uint64_t incoming_price = incoming->price;
+std::uint64_t MatchingEngine::match_order(Order* incoming, std::uint64_t timestamp_ns) {
+    const Side resting_side = opposite(incoming->side);
+    const bool incoming_is_limit = incoming->type == OrderType::Limit;
 
     while (incoming->remaining_qty > 0) {
-        uint64_t best_price = (resting_side == Side::Buy) ? book_.best_bid() : book_.best_ask();
-        
-        // Check if there's a valid price level to match against
-        if (resting_side == Side::Buy) {
-            if (best_price == 0) break; // No bids
-            if (incoming_price != 0 && incoming_price > best_price) break; // Limit price not met
-        } else {
-            if (best_price > book_.max_price_) break; // No asks
-            if (incoming_price != 0 && incoming_price < best_price) break; // Limit price not met
-        }
-
-        PriceLevel* level = book_.levels_[best_price];
-        if (!level || level->empty()) {
-            // Level emptied, update best and continue
+        std::uint64_t best_price = 0;
+        const bool has_liquidity = [&]() -> bool {
             if (resting_side == Side::Buy) {
-                book_.update_best_bid(best_price);
+                best_price = book_.best_bid();
+                if (best_price == 0) return false;
+                // A sell limit only crosses bids at or above its limit price.
+                return !incoming_is_limit || incoming->price <= best_price;
+            }
+            best_price = book_.best_ask();
+            if (best_price > book_.max_price()) return false;
+            // A buy limit only crosses asks at or below its limit price.
+            return !incoming_is_limit || incoming->price >= best_price;
+        }();
+        if (!has_liquidity) break;
+
+        PriceLevel* level = book_.levels_[static_cast<std::size_t>(best_price)];
+        if (!level || level->empty()) {
+            // Defensive: should not happen if bitsets are consistent.
+            if (resting_side == Side::Buy) {
+                book_.clear_bid_bit(best_price);
+                book_.refresh_best_bid(best_price);
             } else {
-                book_.update_best_ask(best_price);
+                book_.clear_ask_bit(best_price);
+                book_.refresh_best_ask(best_price);
             }
             continue;
         }
 
         Order* resting = level->front();
-        if (!resting) break;
+        const std::uint64_t trade_qty =
+            std::min(incoming->remaining_qty, resting->remaining_qty);
 
-        // Determine trade quantity
-        uint64_t trade_qty = std::min(incoming->remaining_qty, resting->remaining_qty);
+        resting->remaining_qty -= trade_qty;
+        incoming->remaining_qty -= trade_qty;
+        level->reduce_volume(trade_qty);
         execute_trade(incoming, resting, trade_qty, timestamp_ns);
 
-        // Update remaining quantities
-        incoming->remaining_qty -= trade_qty;
-        resting->remaining_qty -= trade_qty;
-
         if (resting->remaining_qty == 0) {
-            // Resting order fully filled
+            const std::uint64_t resting_id = resting->order_id;
+            const std::uint64_t resting_qty = resting->quantity;
             resting->status = OrderStatus::Filled;
-            order_map_[resting->order_id] = nullptr;
+            order_map_[resting_id] = nullptr;
             level->pop_front();
-            level->destroy(resting);
-            book_.total_orders_--;
-        } else {
-            // Resting order partially filled
-            resting->status = OrderStatus::PartiallyFilled;
-        }
+            std::destroy_at(resting);
+            alloc_.deallocate(resting, 1);
+            --book_.total_orders_;
+            ++book_.sequence_;
 
-        // Check if resting level is now empty
-        if (level->empty()) {
-            if (resting_side == Side::Buy) {
-                book_.update_best_bid(best_price);
-            } else {
-                book_.update_best_ask(best_price);
+            if (level->empty()) {
+                if (resting_side == Side::Buy) {
+                    book_.clear_bid_bit(best_price);
+                    book_.refresh_best_bid(best_price);
+                } else {
+                    book_.clear_ask_bit(best_price);
+                    book_.refresh_best_ask(best_price);
+                }
             }
+            notify_order_update(resting_id, OrderStatus::Filled, resting_qty);
+        } else {
+            resting->status = OrderStatus::PartiallyFilled;
+            notify_order_update(resting->order_id, OrderStatus::PartiallyFilled,
+                                resting->quantity - resting->remaining_qty);
         }
     }
 
     return incoming->remaining_qty;
 }
 
-void MatchingEngine::execute_trade(Order* aggressor, Order* resting, uint64_t qty, uint64_t timestamp_ns) {
-    Trade trade;
+void MatchingEngine::execute_trade(Order* aggressor, Order* resting, std::uint64_t qty,
+                                   std::uint64_t timestamp_ns) {
+    Trade trade{};
     trade.trade_id = next_trade_id_++;
     trade.timestamp_ns = timestamp_ns;
-    trade.price = resting->price; // Trade at resting order's price
+    trade.price = resting->price;  // executions occur at the resting price
     trade.quantity = qty;
     trade.aggressor_order_id = aggressor->order_id;
     trade.resting_order_id = resting->order_id;
     trade.aggressor_side = aggressor->side;
 
-    trades_.push_back(trade);
     ++total_trades_executed_;
     total_volume_matched_ += qty;
-
+    if (record_trades_) trades_.push_back(trade);
     notify_trade(trade);
 }
 
 void MatchingEngine::notify_trade(const Trade& trade) {
-    if (trade_callback_) {
-        trade_callback_(trade);
-    }
+    if (trade_callback_) trade_callback_(trade);
 }
 
-void MatchingEngine::notify_order_update(uint64_t order_id, OrderStatus status, uint64_t filled_qty) {
-    if (order_update_callback_) {
-        order_update_callback_(order_id, status, filled_qty);
-    }
+void MatchingEngine::notify_order_update(std::uint64_t order_id, OrderStatus status,
+                                         std::uint64_t filled) {
+    if (order_update_callback_) order_update_callback_(order_id, status, filled);
 }
 
-} // namespace quant_lob
+}  // namespace quant_lob

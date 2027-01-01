@@ -5,66 +5,48 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Build type defaults to Release for benchmarks
-if(NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE Release)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# Optimization flags - avoid -flto for benchmarks (conflicts with benchmark::benchmark_main)
-# Avoid -march=native on CI runners (different arch)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -mtune=native")
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -DNDEBUG")
-    # Disable LTO for benchmarks (conflicts with benchmark::benchmark_main)
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fno-lto")
-elseif(MSVC)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /O2 /arch:AVX2")
-endif()
+option(QUANT_LOB_BUILD_BENCH "Build the microbenchmark executable" ON)
 
-# Find Google Benchmark
-find_package(benchmark REQUIRED)
-
-# Find Threads for atomic operations
 find_package(Threads REQUIRED)
 
-# Main library
 add_library(lob STATIC
     src/order_book.cpp
     src/matching_engine.cpp
     src/memory_pool.cpp
     src/order.cpp
-    src/self_trade_prevention.cpp
+    src/price_level.cpp
 )
 
 target_include_directories(lob PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
-
+target_compile_features(lob PUBLIC cxx_std_20)
 target_link_libraries(lob PUBLIC Threads::Threads)
 
-# Benchmark executable (no LTO)
-add_executable(lob_benchmark
-    bench/order_book_benchmark.cpp
-)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(lob PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
-target_link_libraries(lob_benchmark lob benchmark::benchmark_main Threads::Threads)
-set_target_properties(lob_benchmark PROPERTIES
-    LINK_FLAGS "-fno-lto"
-)
+add_executable(lob_order_book_tests test/order_book_test.cpp)
+target_link_libraries(lob_order_book_tests PRIVATE lob)
 
-# Unit tests - separate executables to avoid multiple main()
-add_executable(lob_order_book_tests
-    test/order_book_test.cpp
-)
-target_link_libraries(lob_order_book_tests lob Threads::Threads)
+add_executable(lob_matching_engine_tests test/matching_engine_test.cpp)
+target_link_libraries(lob_matching_engine_tests PRIVATE lob)
 
-add_executable(lob_matching_engine_tests
-    test/matching_engine_test.cpp
-)
-target_link_libraries(lob_matching_engine_tests lob Threads::Threads)
+if(QUANT_LOB_BUILD_BENCH)
+    add_executable(lob_benchmark bench/order_book_benchmark.cpp)
+    target_link_libraries(lob_benchmark PRIVATE lob)
+endif()
 
-# Install targets
+enable_testing()
+add_test(NAME lob_order_book_tests COMMAND lob_order_book_tests)
+add_test(NAME lob_matching_engine_tests COMMAND lob_matching_engine_tests)
+
 install(TARGETS lob
     ARCHIVE DESTINATION lib
     LIBRARY DESTINATION lib

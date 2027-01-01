@@ -1,29 +1,33 @@
 #pragma once
 
-#include "order.hpp"
 #include "memory_pool.hpp"
+#include "order.hpp"
+
 #include <cstdint>
-#include <atomic>
 #include <memory>
+#include <new>
 
 namespace quant_lob {
 
-// A single price level in the order book.
-// Maintains a doubly-linked list of orders at the same price (FIFO).
-// All operations are O(1) — no iteration required for insert/cancel.
+// One price level: a FIFO queue of orders (intrusive doubly-linked list) plus
+// the aggregate resting volume at that price.
+//
+// push_back / remove / pop_front / volume are all O(1). The PriceLevel itself
+// is allocated once from the book's level pool when a price is first touched
+// and kept for the lifetime of the book (bounded by max_levels).
 class PriceLevel final {
 public:
     using Allocator = PoolAllocator<Order>;
 
-    explicit PriceLevel(uint64_t price, Allocator alloc = {})
-        : price_(price), alloc_(alloc), head_(nullptr), tail_(nullptr), order_count_(0) {}
+    explicit PriceLevel(std::uint64_t price, Allocator alloc = {})
+        : price_(price), alloc_(alloc) {}
 
     ~PriceLevel() {
-        // Clean up any remaining orders (should be empty in normal operation)
+        // Normally empty; destroy any leftovers when the book is torn down.
         while (head_) {
             Order* next = head_->next;
-            alloc_.destroy(head_);
-            alloc_.deallocate(head_, sizeof(Order));
+            std::destroy_at(head_);
+            alloc_.deallocate(head_, 1);
             head_ = next;
         }
     }
@@ -33,28 +37,31 @@ public:
     PriceLevel(PriceLevel&&) = delete;
     PriceLevel& operator=(PriceLevel&&) = delete;
 
-    [[nodiscard]] uint64_t price() const noexcept { return price_; }
-    [[nodiscard]] uint64_t order_count() const noexcept { return order_count_; }
+    [[nodiscard]] std::uint64_t price() const noexcept { return price_; }
+    [[nodiscard]] std::uint64_t order_count() const noexcept { return order_count_; }
+    [[nodiscard]] std::uint64_t volume() const noexcept { return volume_; }
     [[nodiscard]] bool empty() const noexcept { return head_ == nullptr; }
     [[nodiscard]] Order* front() noexcept { return head_; }
     [[nodiscard]] const Order* front() const noexcept { return head_; }
     [[nodiscard]] Order* back() noexcept { return tail_; }
 
-    // Add order to tail (FIFO within price level) — O(1)
+    // Append to the tail (time priority) and update aggregate volume.
     Order* push_back(Order* order) noexcept {
         order->prev = tail_;
         order->next = nullptr;
         if (tail_) {
             tail_->next = order;
-            tail_ = order;
         } else {
-            head_ = tail_ = order;
+            head_ = order;
         }
+        tail_ = order;
         ++order_count_;
+        volume_ += order->remaining_qty;
         return order;
     }
 
-    // Remove specific order from this level — O(1)
+    // Unlink an order that is leaving the book (cancel, replace or full fill
+    // of the last resting order handled by caller via reduce_volume).
     void remove(Order* order) noexcept {
         if (order->prev) {
             order->prev->next = order->next;
@@ -68,9 +75,11 @@ public:
         }
         order->prev = order->next = nullptr;
         --order_count_;
+        volume_ -= order->remaining_qty;
     }
 
-    // Pop from head (oldest order) — O(1)
+    // Oldest order (FIFO head), unlinked. Its remaining quantity is assumed to
+    // have been traded already; use reduce_volume for the trade itself.
     Order* pop_front() noexcept {
         Order* order = head_;
         if (order) {
@@ -82,17 +91,26 @@ public:
             }
             order->prev = order->next = nullptr;
             --order_count_;
+            volume_ -= order->remaining_qty;
         }
         return order;
     }
 
-    // Allocate and construct a new order in our pool
-    template<typename... Args>
+    // Account for traded quantity on resting orders at this level.
+    void reduce_volume(std::uint64_t qty) noexcept {
+        if (qty >= volume_) {
+            volume_ = 0;
+        } else {
+            volume_ -= qty;
+        }
+    }
+
+    // Allocate and construct an order from the shared order pool, then append.
+    template <typename... Args>
     Order* emplace(Args&&... args) {
-        // C++23 polymorphic_allocator: allocate takes only size
         Order* order = alloc_.allocate(1);
         try {
-            std::construct_at(order, std::forward<Args>(args)...);
+            std::construct_at(order, static_cast<Args&&>(args)...);
         } catch (...) {
             alloc_.deallocate(order, 1);
             throw;
@@ -100,18 +118,18 @@ public:
         return push_back(order);
     }
 
-    // Destroy and deallocate an order
     void destroy(Order* order) noexcept {
         std::destroy_at(order);
         alloc_.deallocate(order, 1);
     }
 
 private:
-    const uint64_t price_;
+    const std::uint64_t price_;
     Allocator alloc_;
-    Order* head_;
-    Order* tail_;
-    uint64_t order_count_;
+    Order* head_ = nullptr;
+    Order* tail_ = nullptr;
+    std::uint64_t order_count_ = 0;
+    std::uint64_t volume_ = 0;
 };
 
-} // namespace quant_lob
+}  // namespace quant_lob
