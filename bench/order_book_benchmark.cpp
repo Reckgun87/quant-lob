@@ -11,8 +11,8 @@ using namespace quant_lob;
 
 // Helper to create engine for benchmarks
 static inline MatchingEngine* create_engine() {
-    // Smaller pool for CI memory constraints
-    static thread_local OrderPool pool(sizeof(Order), 100000);
+    // Very small pool for CI memory constraints
+    static thread_local OrderPool pool(sizeof(Order), 10000);
     static thread_local MatchingEngine engine(OrderBook::DEFAULT_PRICE_TICKS, PoolAllocator<Order>(&pool));
     return &engine;
 }
@@ -140,7 +140,7 @@ BENCHMARK(BM_DepthQuery)->Threads(1)->UseRealTime()->Unit(benchmark::kNanosecond
 
 // Benchmark: Memory pool allocation throughput
 static void BM_PoolAllocation(benchmark::State& state) {
-    OrderPool pool(sizeof(Order), 100000);
+    OrderPool pool(sizeof(Order), 10000);
     
     for (auto _ : state) {
         void* ptr = pool.allocate(sizeof(Order), alignof(Order));
