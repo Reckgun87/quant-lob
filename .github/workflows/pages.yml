@@ -116,15 +116,15 @@ jobs:
               <title>quant-lob Benchmarks</title>
               <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
               <style>
-                  body { font-family: system-ui, sans-serif; max-width: 1200px; margin: 2rem auto; padding: 0 1rem; }
-                  h1 { color: #1a1a2e; }
-                  .chart-container { margin: 2rem 0; }
-                  .benchmark { border: 1px solid #e0e0e0; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
-                  .benchmark h3 { margin-top: 0; }
-                  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; }
-                  .stat { background: #f5f5f5; padding: 1rem; border-radius: 4px; }
-                  .stat-value { font-size: 1.5rem; font-weight: bold; color: #1a1a2e; }
-                  .stat-label { font-size: 0.875rem; color: #666; }
+                  body {{ font-family: system-ui, sans-serif; max-width: 1200px; margin: 2rem auto; padding: 0 1rem; }}
+                  h1 {{ color: #1a1a2e; }}
+                  .chart-container {{ margin: 2rem 0; }}
+                  .benchmark {{ border: 1px solid #e0e0e0; border-radius: 8px; padding: 1rem; margin: 1rem 0; }}
+                  .benchmark h3 {{ margin-top: 0; }}
+                  .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; }}
+                  .stat {{ background: #f5f5f5; padding: 1rem; border-radius: 4px; }}
+                  .stat-value {{ font-size: 1.5rem; font-weight: bold; color: #1a1a2e; }}
+                  .stat-label {{ font-size: 0.875rem; color: #666; }}
               </style>
           </head>
           <body>
