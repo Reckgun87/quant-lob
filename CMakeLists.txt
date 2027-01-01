@@ -10,12 +10,15 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Aggressive optimization flags for latency-critical code
+# Optimization flags - avoid -flto for benchmarks (conflicts with benchmark::benchmark_main)
+# Avoid -march=native on CI runners (different arch)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -march=native -mtune=native -flto")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -mtune=native")
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -DNDEBUG")
+    # Disable LTO for benchmarks (conflicts with benchmark::benchmark_main)
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fno-lto")
 elseif(MSVC)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /O2 /arch:AVX2 /GL")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /O2 /arch:AVX2")
 endif()
 
 # Find Google Benchmark
@@ -40,20 +43,26 @@ target_include_directories(lob PUBLIC
 
 target_link_libraries(lob PUBLIC Threads::Threads)
 
-# Benchmark executable
+# Benchmark executable (no LTO)
 add_executable(lob_benchmark
     bench/order_book_benchmark.cpp
 )
 
 target_link_libraries(lob_benchmark lob benchmark::benchmark_main Threads::Threads)
-
-# Unit tests
-add_executable(lob_tests
-    test/order_book_test.cpp
-    test/matching_engine_test.cpp
+set_target_properties(lob_benchmark PROPERTIES
+    LINK_FLAGS "-fno-lto"
 )
 
-target_link_libraries(lob_tests lob Threads::Threads)
+# Unit tests - separate executables to avoid multiple main()
+add_executable(lob_order_book_tests
+    test/order_book_test.cpp
+)
+target_link_libraries(lob_order_book_tests lob Threads::Threads)
+
+add_executable(lob_matching_engine_tests
+    test/matching_engine_test.cpp
+)
+target_link_libraries(lob_matching_engine_tests lob Threads::Threads)
 
 # Install targets
 install(TARGETS lob
