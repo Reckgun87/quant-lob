@@ -30,6 +30,7 @@ add_library(lob STATIC
     src/matching_engine.cpp
     src/memory_pool.cpp
     src/order.cpp
+    src/self_trade_prevention.cpp
 )
 
 target_include_directories(lob PUBLIC
